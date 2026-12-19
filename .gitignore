@@ -20,3 +20,6 @@ chroma/
 
 # Arquivos temporários de geração do guia
 /tmp/
+
+# Evidências locais de auditoria
+/RELATORIO-SEGURANCA.md

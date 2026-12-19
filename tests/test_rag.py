@@ -1,7 +1,7 @@
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -39,7 +39,7 @@ def test_local_search():
     assert not rag.local_search(docs, "inexistente", 3)
 
 
-def test_chroma_and_openai_offline():
+def test_vector_store_and_openai_offline():
     cfg = rag.Settings()
     vectors = {"a": [0., 1.], "b": [0.6, 0.8], "c": [1., 0.], "d": [-1., 0.]}
     chunks, _ = rag.extract([(x + ".txt", x.encode()) for x in vectors], 350, 53)
@@ -65,19 +65,16 @@ def test_chroma_and_openai_offline():
         embeddings = OpenAIEmbeddings(model=cfg.embedding_model, api_key="test",
                                       check_embedding_ctx_length=False, http_client=http)
         store = rag.build_index(chunks, embeddings)
-        try:
-            hits = rag.semantic_search(store, question, 3)
-            assert [h.document.page_content for h in hits] == ["c", "b", "a"]
-            assert [h.score for h in hits] == pytest.approx([1., 0.6, 0.], abs=1e-5)
-        finally:
-            store.delete_collection()
+        hits = rag.semantic_search(store, question, 3)
+        assert [h.document.page_content for h in hits] == ["c", "b", "a"]
+        assert [h.score for h in hits] == pytest.approx([1., 0.6, 0.], abs=1e-5)
 
 
 @pytest.fixture
 def codex_run(monkeypatch):
-    run = Mock()
-    monkeypatch.setattr(rag.shutil, "which", lambda _: "codex.exe")
-    monkeypatch.setattr(rag.subprocess, "run", run)
+    run = AsyncMock()
+    monkeypatch.setattr(rag, "codex_executable", lambda _: Path("codex.exe").absolute())
+    monkeypatch.setattr(rag.anyio, "run_process", run)
     return run
 
 
@@ -115,9 +112,9 @@ def test_codex_payload_and_isolation(codex_run, monkeypatch):
 @pytest.mark.parametrize("failure", ["missing", "timeout", "error", "empty"])
 def test_codex_failures(codex_run, monkeypatch, failure):
     if failure == "missing":
-        monkeypatch.setattr(rag.shutil, "which", lambda _: None)
+        monkeypatch.setattr(rag, "codex_executable", lambda _: None)
     if failure == "timeout":
-        codex_run.side_effect = subprocess.TimeoutExpired("codex", 120)
+        codex_run.side_effect = TimeoutError()
     codex_run.return_value = subprocess.CompletedProcess([], int(failure == "error"))
     with pytest.raises(rag.CodexError):
         rag.generate(rag.Settings(), "Pergunta", evidence())
@@ -132,7 +129,7 @@ def test_no_generation_without_evidence(codex_run):
 @pytest.fixture
 def app(monkeypatch):
     monkeypatch.setattr(rag.Settings, "load", lambda: rag.Settings())
-    monkeypatch.setattr(rag, "sources", lambda _: (("teste.txt", b"teste de busca " * 90),))
+    monkeypatch.setattr(rag, "sources", lambda _: ((("teste.txt", b"teste de busca " * 90),), []))
     return AppTest.from_file(str(rag.ROOT / "app.py"), default_timeout=20)
 
 
@@ -155,7 +152,7 @@ def test_ui_explore_and_local_search(app):
 def test_generation_requires_separate_click(app, monkeypatch):
     monkeypatch.setattr(rag.Settings, "load", lambda: rag.Settings(openai_key="test"))
     store = Mock()
-    docs, _ = rag.extract(rag.sources(None), 350, 53)
+    docs, _ = rag.extract(rag.sources(None)[0], 350, 53)
     store.similarity_search_with_score.return_value = [(d, 0.1) for d in docs[:3]]
     monkeypatch.setattr(rag, "openai_index", lambda *args: store)
     generate = Mock(return_value="Resposta [1]")

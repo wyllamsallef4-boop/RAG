@@ -35,14 +35,26 @@ if (-not (Test-Path docs/teste.txt)) {
 3. Em **Explorar chunks**, filtre pelo arquivo para conferir o início, o fim e o tamanho do trecho.
 4. Retire o exemplo de `docs/` antes de usar a base real. Para encerrar o servidor, pressione **Ctrl+C** no terminal.
 
+### Atualizar a versão anterior
+
+Prefira um ambiente virtual novo. No Windows com Python 3.13, use a instalação reproduzível com versões e hashes verificados no lugar do comando de instalação acima.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-win-py313.lock
+```
+
+Caso reutilize um ambiente exclusivo do projeto, encerre o servidor antes de atualizar. Remova os pacotes antigos com `python -m pip uninstall langchain-chroma chromadb orjson` usando o Python desse ambiente. A simples instalação dos novos requisitos não remove dependências antigas.
+
 ## Consultar seus documentos
 
 Coloque os arquivos em `docs/` e atualize a página. O aplicativo percorre as subpastas e lê PDFs com texto selecionável, TXT e Markdown em UTF-8. Converta digitalizações com OCR antes de adicioná-las. Mantenha a documentação do projeto fora dessa pasta para que ela não entre nas respostas.
 
+Use apenas arquivos confiáveis. O leitor ignora links simbólicos, junções e arquivos com múltiplos vínculos. Os limites são 50 documentos, 8 MiB por arquivo, 32 MiB por lote, 200 páginas por PDF, um milhão de caracteres extraídos e 4.000 chunks. O percurso aceita até 1.000 entradas e 10 níveis de subpastas. Se aparecerem avisos de leitura, confira os documentos incluídos antes de consultar. Os limites reduzem o consumo de recursos, mas o processamento de cada página de PDF ainda ocorre no processo do aplicativo.
+
 | Modo | Como funciona | O que sai do computador |
 | --- | --- | --- |
 | **Por palavras** | Compara prefixos e frequência dos termos. Pode encontrar de zero a três trechos por padrão. | A busca ocorre localmente. |
-| **Semântica** | Compara vetores no Chroma por similaridade de cosseno. | A OpenAI recebe os trechos ao criar o índice e a pergunta em cada busca. |
+| **Semântica** | Compara vetores em memória no LangChain por similaridade de cosseno. | A OpenAI recebe os trechos ao criar o índice e a pergunta em cada busca. |
 | **Gerar resposta** | Após a busca semântica, o usuário revisa os trechos e clica no botão. | O Codex recebe instruções, pergunta e trechos exibidos com arquivo, página e número de referência. |
 
 O número entre colchetes na resposta indica a posição do resultado naquela pergunta. Por exemplo, `[2]` aponta para o segundo trecho exibido. O identificador global do chunk aparece no rodapé. Confira as citações, principalmente se uma regra terminar no meio do trecho. A similaridade mede proximidade entre textos e não garante a resposta correta.
@@ -58,7 +70,7 @@ Edite o arquivo local `.env` criado a partir de [`.env.example`](.env.example). 
 | `CHUNK_SIZE` | `350` | Limite de caracteres por trecho. |
 | `CHUNK_OVERLAP_PERCENT` | `15` | Percentual compartilhado entre trechos consecutivos da mesma página. |
 | `TOP_K` | `3` | Máximo de resultados exibidos por consulta. |
-| `CODEX_CLI` | `codex` | Comando ou caminho completo do executável do Codex. |
+| `CODEX_CLI` | `codex` | Instalação padrão ou caminho absoluto confiável para codex.exe. |
 | `CODEX_TIMEOUT_SECONDS` | `120` | Tempo máximo em segundos para gerar a resposta. |
 
 ### Ativar a geração
@@ -71,7 +83,7 @@ Edite o arquivo local `.env` criado a partir de [`.env.example`](.env.example). 
    codex login status
    ```
 
-3. Se necessário, execute `codex login` e entre com a conta do ChatGPT. A geração usa a sessão e a cota do Codex.
+3. O atalho `codex` aponta para `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` na instalação padrão do Windows. Para outra instalação, indique o caminho absoluto do binário em `CODEX_CLI`. O aplicativo recusa binários da pasta do projeto e não procura comandos no PATH. Se necessário, execute `codex login` e entre com a conta do ChatGPT. A geração usa a sessão e a cota do Codex.
 4. Em **Configurações**, confira o modelo de embeddings e a disponibilidade do CLI. Em **Chat**, escolha **Semântica**, envie a pergunta, confira as fontes e clique em **Gerar resposta**.
 
 ## Arquitetura
@@ -82,7 +94,7 @@ flowchart TD
     B --> C["Explorar chunks"]
     B --> D["Busca local por palavras"]
     B --> E["Embeddings da OpenAI"]
-    E --> F["Chroma em memória"]
+    E --> F["Índice em memória do LangChain"]
     D --> G["Trechos com arquivo e página"]
     F --> H["Trechos em ordem de similaridade"]
     H --> I["Revisão e clique em Gerar resposta"]
@@ -90,10 +102,10 @@ flowchart TD
 ```
 
 - [`app.py`](app.py) controla o chat, a exploração de trechos, as configurações e o histórico da sessão. Cada pergunta é independente.
-- [`rag.py`](rag.py) lê as fontes com pypdf e Python, normaliza espaços e divide o texto com LangChain. Uma janela de 350 caracteres compartilha 53 com a próxima e avança 297. A contagem reinicia a cada página e pode cortar palavras.
-- O índice Chroma fica em memória e é compartilhado no processo. Reiniciar o servidor, trocar a chave ou o modelo, modificar os arquivos ou alterar a divisão pode exigir novos embeddings.
+- [`ingestion.py`](ingestion.py) lê as fontes com pypdf e Python, normaliza espaços e divide o texto com LangChain. Uma janela de 350 caracteres compartilha 53 com a próxima e avança 297. A contagem reinicia a cada página e pode cortar palavras.
+- [`rag.py`](rag.py) realiza a recuperação e prepara o pedido ao Codex. O [índice vetorial do LangChain](https://reference.langchain.com/python/langchain-core/vectorstores/in_memory/InMemoryVectorStore) fica em memória e é compartilhado no processo. Reiniciar o servidor, trocar a chave ou o modelo, modificar os arquivos ou alterar a divisão pode exigir novos embeddings.
 - A geração usa uma pasta temporária e uma sessão efêmera em modo de leitura, com shell, plugins, subagentes e busca na web desativados. A instrução pede citações e a indicação de lacunas. O aplicativo não valida automaticamente as afirmações.
-- [`.streamlit/config.toml`](.streamlit/config.toml) limita o servidor a `127.0.0.1`. O aplicativo não autentica usuários nem controla permissões por arquivo. Mantenha o acesso local.
+- [`.streamlit/config.toml`](.streamlit/config.toml) limita o servidor a `127.0.0.1`. A aplicação recusa configurações com endereço diferente de 127.0.0.1 ou proteções CORS e XSRF desativadas. Use apenas em uma sessão privada do computador. Não há autenticação multiusuário nem controle por documento. Não publique o aplicativo por proxy ou túnel.
 
 ## Diagnóstico
 
@@ -105,10 +117,17 @@ flowchart TD
 | O botão de geração não aparece | Faça uma busca em **Semântica** com pelo menos um trecho recuperado. |
 | O Codex falhou | Confira `codex login status`, o caminho do executável e o tempo limite. Os trechos ficam disponíveis para nova tentativa. |
 
+## Verificar a segurança
+
+```powershell
+uvx pip-audit --path .\.venv\Lib\site-packages
+uvx bandit -r app.py rag.py ingestion.py
+```
+
 ## Testes
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-A suíte usa textos de teste e Chroma em memória. Simula as chamadas de embeddings e a execução do Codex. Verifica a divisão, a recuperação, o envio das fontes, o tratamento de falhas e o fluxo da interface, sem precisar de credenciais ou documentos internos.
+A suíte usa textos de teste e um índice em memória do LangChain. Simula as chamadas de embeddings e a execução do Codex. Verifica a divisão, a recuperação, o envio das fontes, o tratamento de falhas e o fluxo da interface, sem precisar de credenciais ou documentos internos.

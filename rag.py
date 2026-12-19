@@ -4,20 +4,19 @@ import json
 import math
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
-from uuid import uuid4
+
+import anyio
 
 from dotenv import dotenv_values
 from langchain_core.documents import Document
-from langchain_text_splitters import CharacterTextSplitter
-from pypdf import PdfReader
+from langchain_core.vectorstores import InMemoryVectorStore
+
+from ingestion import extract, sources
 
 ROOT = Path(__file__).resolve().parent
 SYSTEM_PROMPT = """Você atende as equipes internas da Xperiun Tecnologia S.A.,
@@ -70,45 +69,6 @@ class Settings:
         return cfg
 
 
-def sources(directory: Path):
-    return tuple((path.relative_to(directory).as_posix(), path.read_bytes())
-                 for path in sorted(directory.rglob("*")) if path.is_file())
-
-
-def extract(files, size: int, overlap: int):
-    splitter = CharacterTextSplitter(
-        separator="", chunk_size=size, chunk_overlap=overlap,
-        strip_whitespace=False, add_start_index=True,
-    )
-    chunks, warnings = [], []
-    for name, content in files:
-        try:
-            suffix = Path(name).suffix.lower()
-            if suffix == ".pdf":
-                pages = [p.extract_text() for p in PdfReader(BytesIO(content)).pages]
-            elif suffix in (".txt", ".md"):
-                pages = [content.decode("utf-8-sig")]
-            else:
-                warnings.append(f"{name} tem formato incompatível. Use PDF, TXT ou MD.")
-                continue
-        except Exception:
-            warnings.append(f"Falha ao ler {name}. Verifique a integridade e a proteção do arquivo.")
-            continue
-        if not pages:
-            warnings.append(f"{name} não tem páginas.")
-        for number, page in enumerate(pages, 1):
-            # Expande ligaturas tipográficas sem alterar ordinais, valores e símbolos.
-            text = " ".join((page or "").replace("ﬁ", "fi").replace("ﬂ", "fl").split())
-            if not text:
-                warnings.append(f"{name}, página {number}, sem texto extraível.")
-                continue
-            for doc in splitter.create_documents([text], [{"source": name, "page": number}]):
-                doc.metadata["number"] = len(chunks) + 1
-                doc.id = f"chunk-{len(chunks) + 1}"
-                chunks.append(doc)
-    return chunks, warnings
-
-
 @dataclass(frozen=True)
 class Hit:
     document: Document
@@ -116,20 +76,9 @@ class Hit:
 
 
 def build_index(chunks, embeddings):
-    import chromadb
-    from chromadb.config import Settings as ChromaSettings
-    from langchain_chroma import Chroma
-
-    client = chromadb.EphemeralClient(settings=ChromaSettings(anonymized_telemetry=False))
-    store = Chroma(
-        client=client, collection_name=f"xperiun-{uuid4().hex}",
-        collection_metadata={"hnsw:space": "cosine"}, embedding_function=embeddings,
-    )
-    try:
-        store.add_documents(chunks, ids=[doc.id for doc in chunks])
-    except Exception:
-        store.delete_collection()
-        raise
+    store = InMemoryVectorStore(embeddings)
+    for start in range(0, len(chunks), 64):
+        store.add_documents(chunks[start:start + 64])
     return store
 
 
@@ -145,7 +94,7 @@ def openai_index(chunks, model, api_key):
 
 def semantic_search(store, question, k):
     results = store.similarity_search_with_score(question, k=k)
-    return [Hit(doc, 1 - distance) for doc, distance in results]
+    return [Hit(doc, score) for doc, score in results]
 
 
 def terms(text):
@@ -176,6 +125,46 @@ class CodexError(RuntimeError):
     """Mensagem segura para exibição no Streamlit."""
 
 
+def codex_executable(configured: str) -> Path | None:
+    """Aceita a instalação local conhecida ou um caminho absoluto do administrador."""
+    binary = "codex.exe" if os.name == "nt" else "codex"
+    if configured in {"codex", binary}:
+        if os.name == "nt":
+            candidate = Path.home() / "AppData/Local/Programs/OpenAI/Codex/bin" / binary
+        else:
+            candidate = Path("/usr/local/bin/codex")
+    else:
+        candidate = Path(configured)
+    if not candidate.is_absolute() or candidate.name.lower() != binary:
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if (resolved.is_relative_to(ROOT) or not resolved.is_file()
+            or resolved.name.lower() != binary or not os.access(resolved, os.X_OK)):
+        return None
+    return resolved
+
+
+def _cli_env():
+    keys = {
+        "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+        "PROGRAMDATA", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "CODEX_HOME",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    }
+    return {k: v for k, v in os.environ.items() if k.upper() in keys}
+
+
+async def _run_codex(command, prompt, folder, timeout):
+    with anyio.fail_after(timeout), open(os.devnull, "wb") as sink:
+        return await anyio.run_process(
+            command, input=prompt.encode("utf-8"), cwd=folder, env=_cli_env(),
+            stdout=sink, stderr=sink, check=False,
+            creationflags=0x08000000 if os.name == "nt" else 0,  # CREATE_NO_WINDOW
+        )
+
+
 def generate(settings, question, hits):
     """Envia somente o contexto recuperado a uma sessão independente do Codex CLI."""
     if not hits:
@@ -188,36 +177,30 @@ def generate(settings, question, hits):
             for i, hit in enumerate(hits, 1)
         ],
     }
-    executable = shutil.which(settings.codex_cli)
+    executable = codex_executable(settings.codex_cli)
     if not executable:
         raise CodexError("Codex CLI não encontrado. Confira CODEX_CLI no .env e reinicie o Streamlit.")
     prompt = SYSTEM_PROMPT + "\n\n" + json.dumps(payload, ensure_ascii=False)
-    # O CLI usa o login do usuário. Não repasse chaves da aplicação ao processo.
-    env = {k: v for k, v in os.environ.items() if not k.upper().endswith("_API_KEY")}
     try:
         with tempfile.TemporaryDirectory(prefix="xperiun-codex-") as folder:
             output = Path(folder) / "resposta.txt"
             command = [
-                executable, "exec", "--ephemeral", "--ignore-user-config",
+                str(executable), "exec", "--ephemeral", "--ignore-user-config",
                 "--no-subagents", "--sandbox", "read-only", "--skip-git-repo-check",
                 "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "plugins",
                 "-c", 'web_search="disabled"', "--color", "never",
                 "--output-last-message", str(output), "-",
             ]
-            result = subprocess.run(
-                command, input=prompt.encode("utf-8"), cwd=folder, env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=settings.codex_timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            result = anyio.run(_run_codex, command, prompt, folder, settings.codex_timeout)
             if result.returncode:
                 raise CodexError(
                     "O Codex não concluiu a consulta. Verifique o login com "
                     "'codex login status', a conexão e o limite de uso."
                 )
             answer = output.read_text(encoding="utf-8").strip() if output.is_file() else ""
-    except subprocess.TimeoutExpired as exc:
+    except TimeoutError as exc:
         raise CodexError(f"O Codex excedeu {settings.codex_timeout} segundos. Tente novamente.") from exc
-    except (OSError, UnicodeError) as exc:
+    except (OSError, UnicodeError, ExceptionGroup) as exc:
         raise CodexError("Falha ao executar o Codex CLI. Confira a instalação e as permissões.") from exc
     if not answer:
         raise CodexError("O Codex retornou uma resposta vazia. Tente novamente.")

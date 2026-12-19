@@ -2,16 +2,22 @@
 
 import base64
 import hashlib
-import shutil
 from collections import Counter
 from html import escape
 
 import streamlit as st
 
+import ingestion
 import rag
 
 st.set_page_config(page_title="Xperiun · Assistente interno", page_icon=":material/layers:",
                    layout="wide", initial_sidebar_state="expanded")
+if (st.get_option("server.address") != "127.0.0.1"
+        or not st.get_option("server.enableCORS")
+        or not st.get_option("server.enableXsrfProtection")):
+    st.error("Use o servidor local em 127.0.0.1 com as proteções CORS e XSRF ativas.")
+    st.stop()
+
 st.html(rag.ROOT / "style.css")
 state = st.session_state
 state.setdefault("page", "Chat")
@@ -24,7 +30,7 @@ def load_chunks(files, size, overlap):
     return rag.extract(files, size, overlap)
 
 
-@st.cache_resource(show_spinner=False, max_entries=1, on_release=lambda store: store.delete_collection())
+@st.cache_resource(show_spinner=False, max_entries=1)
 def index(version, model, credential_id, _chunks, _key):
     return rag.openai_index(_chunks, model, _key)
 
@@ -47,17 +53,18 @@ def show_error(exc, provider):
 
 try:
     cfg = rag.Settings.load()
-    files = rag.sources(rag.ROOT / "docs")
-    chunks, warnings = load_chunks(files, cfg.size, cfg.overlap)
-except (OSError, ValueError) as exc:
-    st.error(f"Confira os arquivos em docs/ e as configurações em .env. {exc}")
+    files, source_warnings = rag.sources(rag.ROOT / "docs")
+    chunks, read_warnings = load_chunks(files, cfg.size, cfg.overlap)
+    warnings = source_warnings + read_warnings
+except (OSError, ValueError, RuntimeError):
+    st.error("Confira as permissões e os limites de docs/ e a configuração do arquivo .env.")
     st.stop()
 
 counts = Counter(doc.metadata["source"] for doc in chunks)
 version = hashlib.sha256(b"".join(
     hashlib.sha256(name.encode()).digest() + hashlib.sha256(content).digest()
     for name, content in files
-) + f"codex:{cfg.size}:{cfg.overlap}".encode()).hexdigest()
+) + f"langchain-memory:{cfg.size}:{cfg.overlap}".encode()).hexdigest()
 if state.get("version") != version:
     state.update(version=version, history=[], current=None)
 
@@ -87,14 +94,17 @@ with st.sidebar:
         st.caption("Suas consultas aparecerão aqui.")
     for i in reversed(range(len(state.history))):
         question = state.history[i]["question"]
-        st.button(question[:29] + ("…" if len(question) > 29 else ""),
+        label = question.replace("[", "［").replace("]", "］").replace("<", "‹")
+        st.button(label[:29] + ("…" if len(label) > 29 else ""),
                   key=f"history_{i}", width="stretch", on_click=navigate,
-                  args=("Chat", i), help=question)
+                  args=("Chat", i), help=label)
     st.html(f"""<div class="library"><span class="dot"></span> Base de conhecimento
         <div>{len(counts)} documentos &nbsp;·&nbsp; {len(chunks)} chunks</div></div>""")
 
-for warning in warnings:
-    st.warning(warning)
+if warnings:
+    with st.expander(f"Avisos de leitura ({len(warnings)})", expanded=True):
+        for warning in warnings:
+            st.text(warning)
 
 
 def configuration():
@@ -104,7 +114,14 @@ def configuration():
         st.subheader("Processamento local")
         st.write(f"{len(counts)} documentos · {len(chunks)} chunks · até {cfg.size} caracteres")
         st.write(f"Sobreposição de {cfg.overlap_percent}% ({cfg.overlap} caracteres) na mesma página.")
-        st.write(f"Até {cfg.k} resultados por pergunta. O índice Chroma fica em memória.")
+        st.write(f"Até {cfg.k} resultados por pergunta. O índice do LangChain fica em memória.")
+    with st.container(border=True):
+        st.subheader("Proteções de acesso e leitura")
+        st.caption("Acesso local em 127.0.0.1 · CORS e XSRF ativos")
+        st.write("Apenas PDF, TXT e Markdown da pasta docs/. Links e atalhos são ignorados.")
+        st.caption(f"Até {ingestion.MAX_FILES} arquivos · {ingestion.MAX_FILE_BYTES // 2**20} MiB "
+                   f"por arquivo · {ingestion.MAX_BATCH_BYTES // 2**20} MiB por lote · "
+                   f"{ingestion.MAX_PAGES} páginas por PDF · {ingestion.MAX_CHUNKS} chunks")
     with st.container(border=True):
         st.subheader("Busca semântica")
         st.write(cfg.embedding_model)
@@ -113,7 +130,7 @@ def configuration():
                  "Cada nova consulta envia a pergunta para comparação por similaridade de cosseno.")
     with st.container(border=True):
         st.subheader("Geração da resposta · Codex")
-        installed = shutil.which(cfg.codex_cli) is not None
+        installed = rag.codex_executable(cfg.codex_cli) is not None
         st.caption(f"Codex CLI · {'Encontrado' if installed else 'Não encontrado'} · "
                    f"Tempo limite de {cfg.codex_timeout} segundos")
         st.write("Ao clicar em Gerar resposta, o Codex recebe as instruções abaixo, a pergunta "
@@ -179,7 +196,7 @@ def search(question, semantic):
                 store = index(version, cfg.embedding_model, key_id, chunks, cfg.openai_key)
                 hits = rag.semantic_search(store, question, min(cfg.k, len(chunks)))
         except Exception as exc:
-            show_error(exc, "OpenAI ou Chroma")
+            show_error(exc, "OpenAI ou índice local")
             return
     else:
         hits = rag.local_search(chunks, question, cfg.k)

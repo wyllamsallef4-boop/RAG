@@ -1,0 +1,22 @@
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.streamlit/secrets.toml
+*.log
+chroma/
+
+# Fontes locais e materiais internos
+/docs/
+/contexto/
+/validacao-rag.md
+/agents.md
+/prd.md
+/spec.md
+
+# Arquivos temporários de geração do guia
+/tmp/
